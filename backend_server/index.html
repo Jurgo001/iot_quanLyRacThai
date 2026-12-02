@@ -197,7 +197,7 @@
       <div class="kpi-val" id="kpi-total">6</div>
     </div>
     <div class="kpi-card" style="border-left-color:#d32f2f;">
-      <div class="kpi-label">Cần thu gom ≥80%</div>
+      <div class="kpi-label">Chưa thu gom ≥80%</div>
       <div class="kpi-val" style="color:#d32f2f;" id="kpi-full">0</div>
     </div>
     <div class="kpi-card" style="border-left-color:#f57c00;">
@@ -633,13 +633,16 @@
         const isErr = (b.sensor_status !== 'OK');
         const hasFire = b.fire_detected === true;
         const hasTilt = b.tilt_detected === true;
+        const collected = b.trip_info?.action_status === 'COLLECTED';
+        const falseAlarm = b.trip_info?.action_status === 'FALSE_ALARM';
+        const reviewPending = b.priority_request?.status === 'PENDING';
         if (isErr) countErr++;
-        else if (b.status === 'NEED_COLLECTION') countFull++;
-        else if (b.status === 'NEAR_FULL') countNear++;
+        else if (!collected && !falseAlarm && b.status === 'NEED_COLLECTION') countFull++;
+        else if (!collected && !falseAlarm && b.status === 'NEAR_FULL') countNear++;
 
-        const badgeClass = hasFire ? 'FIRE_DETECTED' : hasTilt ? 'TILT_DETECTED' : isErr ? b.sensor_status : b.status;
-        const badgeText = hasFire ? 'Nguy cơ cháy' : hasTilt ? 'Thùng nghiêng' : isErr ? (b.sensor_status === 'OFFLINE' ? 'Mất kết nối' : 'Lỗi cảm biến') : b.status === 'NEED_COLLECTION' ? 'Cần thu gom' : b.status === 'NEAR_FULL' ? 'Gần đầy' : 'Bình thường';
-        const color = hasFire ? '#b91c1c' : hasTilt ? '#b45309' : isErr ? '#475569' : (b.status === 'NEED_COLLECTION' ? '#d32f2f' : (b.status === 'NEAR_FULL' ? '#f57c00' : '#2e7d32'));
+        const badgeClass = hasFire ? 'FIRE_DETECTED' : hasTilt ? 'TILT_DETECTED' : isErr ? b.sensor_status : (collected ? 'NORMAL' : b.status);
+        const badgeText = hasFire ? 'Nguy cơ cháy' : hasTilt ? 'Thùng nghiêng' : isErr ? (b.sensor_status === 'OFFLINE' ? 'Mất kết nối' : 'Lỗi cảm biến') : collected ? 'Đã thu gom' : falseAlarm ? 'Yêu cầu sai' : reviewPending ? 'Chờ duyệt ưu tiên' : b.status === 'NEED_COLLECTION' ? 'Cần thu gom' : b.status === 'NEAR_FULL' ? 'Gần đầy' : 'Bình thường';
+        const color = hasFire ? '#b91c1c' : hasTilt ? '#b45309' : isErr ? '#475569' : (collected ? '#2e7d32' : falseAlarm ? '#64748b' : b.status === 'NEED_COLLECTION' ? '#d32f2f' : b.status === 'NEAR_FULL' ? '#f57c00' : '#2e7d32');
 
         if (markers[b.bin_id]) map.removeLayer(markers[b.bin_id]);
         markers[b.bin_id] = L.circleMarker([b.lat, b.lng], {
@@ -684,10 +687,13 @@
             <div class="compact-measure"><strong>${b.fill_percent >= 0 ? b.fill_percent + '<small>%</small>' : '—'}</strong><span>${age}${b.is_priority ? ' · <b class="priority-tag">Ưu tiên</b>' : ''}</span></div>
             <div class="fill-track"><div style="width:${Math.max(0,Math.min(100,b.fill_percent))}%;background:${color}"></div></div>
             ${hasFire ? '<div class="hazard-alert fire">Nguy cơ cháy do khí · Yêu cầu xử lý an toàn</div>' : ''}
-            ${hasTilt ? '<div class="hazard-alert tilt">Thùng nghiêng · Cần kiểm tra</div>' : ''}
+            ${hasTilt ? '<div class="hazard-alert tilt">Thùng nghiêng · Vẫn được lập tuyến nếu cần thu gom; tài xế phải kiểm tra hiện trường</div>' : ''}
+            ${collected ? '<p class="p3-note">Đã thu gom trong chuyến. Phần trăm phía trên là số đo cảm biến gần nhất, chưa tự đặt về 0%.</p>' : ''}
+            ${b.is_priority && dashboardIdentity?.role === 'admin' ? `<div class="bin-actions"><button class="btn btn-skip" onclick="cancelPriority('${b.bin_id}')">Hủy ưu tiên (Admin)</button></div>` : ''}
             ${tripStatusHtml}
-            <div class="bin-actions"><button class="btn btn-collect" onclick="confirmStop('${b.bin_id}', 'COLLECTED')">Đã thu gom</button><button class="btn btn-skip" onclick="openSkipModal('${b.bin_id}')">Bỏ qua</button>${b.data_source !== 'WOKWI' ? `<button class="btn priority-toggle ${b.is_priority ? 'is-priority' : ''}" onclick="setBinPriority('${b.bin_id}', ${!b.is_priority})">${b.is_priority ? 'Hủy ưu tiên' : 'Ưu tiên'}</button>` : ''}</div>
-            <details class="bin-details" data-bin="${b.bin_id}" ${openBinDetails.has(b.bin_id) ? 'open' : ''} ontoggle="this.open ? openBinDetails.add(this.dataset.bin) : openBinDetails.delete(this.dataset.bin)"><summary>Chi tiết${b.data_source !== 'WOKWI' ? ' & mô phỏng' : ' thiết bị'}</summary><div class="details-content"><div class="device-facts"><span>Thiết bị</span><code>${escapeHtml(b.device_id)}</code><span>Khoảng cách</span><b>${b.distance_cm >= 0 ? b.distance_cm + ' cm' : 'Không hợp lệ'}</b><span>Nguồn</span><b>${b.data_source === 'WOKWI' ? 'ESP32 / Wokwi' : 'Mô phỏng'}</b></div>${simControlsHtml}${b.data_source === 'WOKWI' ? '<p class="p3-note">Ưu tiên được điều khiển bằng nút trên thiết bị.</p>' : ''}${alertHtml ? `<p class="p3-note">${alertHtml}</p>` : ''}</div></details>
+            ${reviewPending ? `<div class="hazard-alert tilt">Yêu cầu ưu tiên đang chờ Admin xác minh · Đã bấm ${b.priority_request.attempts} lần</div>${dashboardIdentity?.role === 'admin' ? `<div class="bin-actions"><button class="btn btn-collect" onclick="reviewPriority('${b.bin_id}', true)">Duyệt ưu tiên</button><button class="btn btn-skip" onclick="reviewPriority('${b.bin_id}', false)">Từ chối</button></div>` : ''}` : ''}
+            <div class="bin-actions">${!collected && !falseAlarm ? `<button class="btn btn-collect" onclick="confirmStop('${b.bin_id}', 'COLLECTED')">Đã thu gom</button><button class="btn btn-skip" onclick="openSkipModal('${b.bin_id}')">Bỏ qua</button>${b.is_priority ? `<button class="btn btn-skip" onclick="reportFalsePriority('${b.bin_id}')">Báo ưu tiên sai</button>` : ''}` : ''}${b.data_source !== 'WOKWI' ? `<button class="btn priority-toggle ${b.is_priority ? 'is-priority' : ''}" onclick="setBinPriority('${b.bin_id}', ${!b.is_priority})">${b.is_priority ? 'Hủy ưu tiên' : 'Ưu tiên'}</button>` : ''}</div>
+            <details class="bin-details" data-bin="${b.bin_id}" ${openBinDetails.has(b.bin_id) ? 'open' : ''} ontoggle="this.open ? openBinDetails.add(this.dataset.bin) : openBinDetails.delete(this.dataset.bin)"><summary>Chi tiết${b.data_source !== 'WOKWI' ? ' & mô phỏng' : ' thiết bị'}</summary><div class="details-content"><div class="device-facts"><span>Thiết bị</span><code>${escapeHtml(b.device_id)}</code><span>Khoảng cách</span><b>${b.distance_cm >= 0 ? b.distance_cm + ' cm' : 'Không hợp lệ'}</b><span>Nguồn</span><b>${b.data_source === 'WOKWI' ? 'ESP32 / Wokwi' : 'Mô phỏng'}</b></div>${simControlsHtml}${b.data_source === 'WOKWI' ? '<p class="p3-note">Người dân nhấn nút để gửi yêu cầu ưu tiên; khi bật chế độ duyệt, Admin phải xác minh trước khi lập tuyến.</p>' : ''}${alertHtml ? `<p class="p3-note">${alertHtml}</p>` : ''}</div></details>
           </article>
         `;
       });
@@ -747,6 +753,44 @@
         }
       }
       return false;
+    }
+
+    async function reviewPriority(binId, approve) {
+      const note = window.prompt(approve
+        ? 'Ghi căn cứ xác minh trước khi duyệt (VD: nhân viên khu vực xác nhận rác bốc mùi):'
+        : 'Ghi lý do từ chối yêu cầu ưu tiên:', approve ? 'Nhân viên vệ sinh đã xác minh tại chỗ' : 'Kiểm tra không phát hiện tình trạng cần xử lý sớm');
+      if (note === null) return;
+      if (note.trim().length < 3 || note.length > 200) { window.alert('Lý do phải dài 3–200 ký tự'); return; }
+      const ok = await adminPost('/api/priority/review', {bin_id:binId, decision:approve?'APPROVE':'REJECT', note:note.trim()});
+      if (!ok) return;
+      await loadBins();
+      await loadLogs();
+      if (lastRouteData) await optimizeRoute();
+    }
+
+    async function cancelPriority(binId) {
+      if (dashboardIdentity?.role !== 'admin') {
+        window.alert('Chỉ Admin được hủy ưu tiên trong chế độ duyệt.');
+        return;
+      }
+      const note = window.prompt('Nhập lý do hủy ưu tiên ' + binId + ':', 'Yêu cầu không hợp lệ, đã xác minh tại hiện trường');
+      if (note === null) return;
+      if (note.trim().length < 3 || note.length > 200) {
+        window.alert('Lý do phải từ 3 đến 200 ký tự.');
+        return;
+      }
+      const ok = await adminPost('/api/priority/cancel', {bin_id:binId, note:note.trim()});
+      if (!ok) return;
+      await loadBins();
+      await loadLogs();
+      if (lastRouteData) await optimizeRoute();
+    }
+
+    async function reportFalsePriority(binId) {
+      const reason = window.prompt('Lý do báo sai ưu tiên (chỉ dùng sau khi kiểm tra thực tế):', 'Đã kiểm tra tại chỗ: không có nhu cầu thu gom sớm');
+      if (reason === null) return;
+      if (!reason.trim() || reason.length > 200) { window.alert('Cần ghi lý do hợp lệ'); return; }
+      await confirmStop(binId, 'FALSE_ALARM', reason.trim());
     }
 
     async function setBinPriority(binId, enabled) {
@@ -880,7 +924,10 @@
       sumEl.innerHTML = `<div class="driver-summary"><span>Lộ trình hôm nay <b class="model-tag">Mô phỏng</b></span><strong>${Number(data.optimized_distance_m).toLocaleString('vi-VN')} <small>m còn lại</small></strong><span>${data.legs.length} chặng · ${escapeHtml(data.current_location_name)}</span></div>`;
       listEl.innerHTML = data.legs.map((leg,index) => {
         const isDepot = leg.to_id === 'DEPOT';
-        return `<article class="driver-stop ${index === 0 ? 'next-stop' : ''}"><div class="stop-label"><span>${index === 0 ? 'ĐIỂM TIẾP THEO' : 'ĐIỂM ' + leg.step}</span><b>${Number(leg.distance_m).toLocaleString('vi-VN')} m</b></div><h3>${escapeHtml(leg.to_name)}</h3>${!isDepot ? `<div class="driver-actions"><button class="btn btn-collect" onclick="confirmStop('${leg.to_id}', 'COLLECTED')">Xác nhận thu gom</button><button class="btn btn-skip" onclick="openSkipModal('${leg.to_id}')">Báo sự cố</button></div>` : '<p class="p3-note">Trở về điểm tập kết</p>'}<details class="route-details"><summary>Xem chặng</summary><p class="p3-note">${escapeHtml(leg.from_id)} → ${escapeHtml(leg.to_id)}<br>${escapeHtml(String(leg.via_nodes))}</p></details></article>`;
+        const tiltWarning = !isDepot && data.ordered_stops?.some(s => s.id === leg.to_id && s.tilt_detected)
+          ? '<div class="hazard-alert tilt">⚠️ Thùng đang nghiêng: kiểm tra và ổn định thùng nếu an toàn trước khi thu gom; nếu không an toàn, chọn Báo sự cố.</div>'
+          : '';
+        return `<article class="driver-stop ${index === 0 ? 'next-stop' : ''}"><div class="stop-label"><span>${index === 0 ? 'ĐIỂM TIẾP THEO' : 'ĐIỂM ' + leg.step}</span><b>${Number(leg.distance_m).toLocaleString('vi-VN')} m</b></div><h3>${escapeHtml(leg.to_name)}</h3>${tiltWarning}${!isDepot ? `<div class="driver-actions"><button class="btn btn-collect" onclick="confirmStop('${leg.to_id}', 'COLLECTED')">Xác nhận thu gom</button><button class="btn btn-skip" onclick="openSkipModal('${leg.to_id}')">Báo sự cố</button>${data.ordered_stops?.some(s => s.id === leg.to_id && s.is_priority) ? `<button class="btn btn-skip" onclick="reportFalsePriority('${leg.to_id}')">Báo ưu tiên sai</button>` : ''}</div>` : '<p class="p3-note">Trở về điểm tập kết</p>'}<details class="route-details"><summary>Xem chặng</summary><p class="p3-note">${escapeHtml(leg.from_id)} → ${escapeHtml(leg.to_id)}<br>${escapeHtml(String(leg.via_nodes))}</p></details></article>`;
       }).join('');
     }
 

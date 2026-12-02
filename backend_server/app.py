@@ -31,6 +31,9 @@ DB_FILE = os.environ.get("IOT_DB_PATH", os.path.join(BASE_DIR, "smart_waste.db")
 HTML_FILE = os.path.join(BASE_DIR, "index.html")
 LOCK_READS = os.getenv("IOT_P3_LOCK_READS", "0") == "1"
 DISABLE_LEGACY_ADMIN = os.getenv("IOT_P3_DISABLE_LEGACY_ADMIN", "0") == "1"
+# Demo extension: opt in, preserve legacy P0-P4 behavior and tests by default.
+REQUIRE_PRIORITY_REVIEW = os.getenv("IOT_REQUIRE_PRIORITY_REVIEW", "0") == "1"
+PRIORITY_RETRY_COOLDOWN_SEC = 60
 
 # P1-1: Demo-only keys generated on this PC, never commit this JSON to Git.
 LOCAL_KEYS_FILE = os.path.join(BASE_DIR, "p1_local_keys.json")
@@ -63,6 +66,16 @@ def require_admin_key(x_api_key: Optional[str] = Header(default=None, alias="X-A
         verify_bearer(DB_FILE, authorization, {"operator", "admin"})
         return
     raise HTTPException(status_code=401, detail="Admin API key or operator/admin token required")
+
+
+def require_priority_admin(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+                           authorization: Optional[str] = Header(default=None, alias="Authorization")):
+    # Approval must be by an admin, never the driver/operator or viewer.
+    if authorization:
+        return verify_bearer(DB_FILE, authorization, {"admin"})
+    if x_api_key is not None and not DISABLE_LEGACY_ADMIN and secrets.compare_digest(x_api_key, ADMIN_API_KEY):
+        return {"role": "admin", "username": "legacy_local_admin"}
+    raise HTTPException(status_code=401, detail="Admin token/key required for reviewing priority")
 
 
 def require_reporting_user(authorization: Optional[str] = Header(default=None, alias="Authorization")):
@@ -189,6 +202,16 @@ def init_db():
         skip_reason TEXT,
         updated_at REAL
     )''')
+    # Additive migration: existing bins, telemetry and trips remain unchanged.
+    c.execute('''CREATE TABLE IF NOT EXISTS priority_requests (
+        bin_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL CHECK(status IN ('PENDING','APPROVED','REJECTED','CLOSED')),
+        attempts INTEGER NOT NULL DEFAULT 1,
+        requested_at REAL NOT NULL,
+        reviewed_at REAL,
+        reviewed_by TEXT,
+        note TEXT
+    )''')
 
     # P2-Stage1 additive migration. Preserve every existing sensor reading,
     # trip, priority flag and event in the real project database.
@@ -291,12 +314,12 @@ class PriorityInput(BaseModel):
 class ConfirmInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     bin_id: str = Field(pattern=r"^BIN_0[1-6]$")
-    action: Literal["COLLECTED", "SKIPPED"]
+    action: Literal["COLLECTED", "SKIPPED", "FALSE_ALARM"]
     reason: str = Field(default="", max_length=200)
 
     @model_validator(mode="after")
     def validate_reason(self):
-        if self.action == "SKIPPED" and not self.reason.strip():
+        if self.action in ("SKIPPED", "FALSE_ALARM") and not self.reason.strip():
             raise ValueError("SKIPPED requires a reason")
         return self
 
@@ -379,6 +402,71 @@ def set_bin_priority(req: PriorityInput, _authorized: None = Depends(require_adm
         return {"status": "updated", "bin_id": req.bin_id, "is_priority": req.is_priority}
 
 
+# Public-button requests are never proof that a bin is full or smells bad.
+class PriorityReviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    bin_id: str = Field(pattern=r"^BIN_0[1-6]$")
+    decision: Literal["APPROVE", "REJECT"]
+    note: str = Field(min_length=3, max_length=200)
+
+
+@app.post("/api/priority/review")
+def review_priority(req: PriorityReviewInput, reviewer: dict = Depends(require_priority_admin)):
+    if not REQUIRE_PRIORITY_REVIEW:
+        raise HTTPException(status_code=409, detail="Priority review mode disabled")
+    with p1_5_db_transaction() as conn:
+        c = conn.cursor()
+        c.execute("SELECT status FROM priority_requests WHERE bin_id=?", (req.bin_id,))
+        found = c.fetchone()
+        if not found or found[0] != "PENDING":
+            raise HTTPException(status_code=409, detail="No pending priority request")
+        if req.decision == "APPROVE":
+            c.execute("SELECT 1 FROM trip_stops WHERE bin_id=?", (req.bin_id,))
+            if c.fetchone():
+                raise HTTPException(status_code=409, detail="Trip already handled this bin")
+        now = time.time()
+        approved = req.decision == "APPROVE"
+        c.execute("UPDATE priority_requests SET status=?, reviewed_at=?, reviewed_by=?, note=? WHERE bin_id=?",
+                  ("APPROVED" if approved else "REJECTED", now, reviewer["username"], req.note, req.bin_id))
+        c.execute("UPDATE bins SET is_priority=? WHERE bin_id=?", (int(approved), req.bin_id))
+        log_alert_event(c, req.bin_id, "PRIORITY_APPROVED" if approved else "PRIORITY_REJECTED",
+                        f"{reviewer['username']}: {req.note}", now)
+        conn.commit()
+        return {"status": "approved" if approved else "rejected", "bin_id": req.bin_id}
+
+
+# Admin may cancel a wrong or previously active (legacy) priority safely,
+# including BIN_01 which is read-only in the generic web simulator API.
+class PriorityCancelInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    bin_id: str = Field(pattern=r"^BIN_0[1-6]$")
+    note: str = Field(min_length=3, max_length=200)
+
+
+@app.post("/api/priority/cancel")
+def cancel_priority(req: PriorityCancelInput, reviewer: dict = Depends(require_priority_admin)):
+    if not REQUIRE_PRIORITY_REVIEW:
+        raise HTTPException(status_code=409, detail="Priority review mode disabled")
+    with p1_5_db_transaction() as conn:
+        c = conn.cursor()
+        c.execute("SELECT is_priority FROM bins WHERE bin_id=?", (req.bin_id,))
+        bin_row = c.fetchone()
+        if not bin_row:
+            raise HTTPException(status_code=404, detail="Bin not found")
+        c.execute("SELECT status FROM priority_requests WHERE bin_id=?", (req.bin_id,))
+        request_row = c.fetchone()
+        if not bin_row[0] and not (request_row and request_row[0] in ("PENDING", "APPROVED")):
+            raise HTTPException(status_code=409, detail="No active or pending priority to cancel")
+        now = time.time()
+        c.execute("UPDATE bins SET is_priority=0 WHERE bin_id=?", (req.bin_id,))
+        c.execute("UPDATE priority_requests SET status='CLOSED', reviewed_at=?, reviewed_by=?, note=? WHERE bin_id=?",
+                  (now, reviewer["username"], req.note, req.bin_id))
+        log_alert_event(c, req.bin_id, "PRIORITY_CANCELLED",
+                        f"{reviewer['username']}: {req.note}", now)
+        conn.commit()
+        return {"status": "cancelled", "bin_id": req.bin_id}
+
+
 # 1. API Nhận bản tin từ mạch Wokwi ESP32
 @app.post("/api/telemetry")
 def receive_telemetry(data: TelemetryInput, _authorized: None = Depends(require_device_key)):
@@ -416,7 +504,26 @@ def receive_telemetry(data: TelemetryInput, _authorized: None = Depends(require_
         (message_id, captured_at_unix, received_at, delivery_delay_seconds)
         VALUES (?,?,?,?)''', (data.message_id, data.captured_at_unix, now, delay))
     new_prio = 1 if data.is_priority else old_prio
-    if data.is_priority and not old_prio:
+    if REQUIRE_PRIORITY_REVIEW:
+        # Never dispatch solely because a public button was pressed.
+        new_prio = old_prio
+        if data.is_priority:
+            c.execute("SELECT status, attempts, reviewed_at FROM priority_requests WHERE bin_id=?", (data.bin_id,))
+            reqrow = c.fetchone()
+            if old_prio:
+                pass  # Already approved/active. Repeated presses do not change dispatch state.
+            elif reqrow and reqrow[0] == "PENDING":
+                c.execute("UPDATE priority_requests SET attempts=attempts+1 WHERE bin_id=?", (data.bin_id,))
+            elif reqrow and reqrow[0] == "REJECTED" and reqrow[2] is not None and now - reqrow[2] < PRIORITY_RETRY_COOLDOWN_SEC:
+                c.execute("UPDATE priority_requests SET attempts=attempts+1 WHERE bin_id=?", (data.bin_id,))
+            else:
+                c.execute('''INSERT INTO priority_requests(bin_id,status,attempts,requested_at,reviewed_at,reviewed_by,note)
+                             VALUES(?, 'PENDING', 1, ?, NULL, NULL, NULL)
+                             ON CONFLICT(bin_id) DO UPDATE SET status='PENDING', attempts=1,
+                                 requested_at=excluded.requested_at, reviewed_at=NULL, reviewed_by=NULL, note=NULL''',
+                          (data.bin_id, now))
+                log_alert_event(c, data.bin_id, "PRIORITY_PENDING", "Người dân bấm nút; chờ điều phối viên xác minh", now)
+    elif data.is_priority and not old_prio:
         log_alert_event(c, data.bin_id, "PRIORITY_ON", "Nút khẩn cấp trên Wokwi", now)
     if old_updated is not None and now - old_updated > 60:
         log_alert_event(c, data.bin_id, "DEVICE_ONLINE", "Thiết bị kết nối và gửi dữ liệu lại", now)
@@ -618,6 +725,8 @@ def get_bins(_authorized: Optional[dict] = Depends(require_read_access)):
     rows = c.fetchall()
     c.execute("SELECT bin_id, action_status, skip_reason FROM trip_stops")
     stops = {r[0]: {"action_status": r[1], "skip_reason": r[2]} for r in c.fetchall()}
+    c.execute("SELECT bin_id, status, attempts, note FROM priority_requests")
+    priority_requests = {r[0]: {"status": r[1], "attempts": r[2], "note": r[3]} for r in c.fetchall()}
     conn.close()
 
     now = time.time()
@@ -641,7 +750,8 @@ def get_bins(_authorized: Optional[dict] = Depends(require_read_access)):
             "seconds_ago": seconds_ago,
             "data_source": "WOKWI" if r[0] == "BIN_01" else "SIMULATED",
             "consecutive_count": r[11],
-            "trip_info": stops.get(r[0], None)
+            "trip_info": stops.get(r[0], None),
+            "priority_request": priority_requests.get(r[0]) if REQUIRE_PRIORITY_REVIEW else None
         })
 
     # Chuẩn bị danh sách cạnh đồ thị để vẽ lớp mạng lưới đường nội bộ trên bản đồ
@@ -747,7 +857,7 @@ def solve_tsp_nn_and_2opt(nodes, cost_matrix):
 def optimize_route(_authorized: Optional[dict] = Depends(require_read_access)):
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("SELECT bin_id, name, lat, lng, fill_percent, status, is_priority FROM bins ORDER BY lat DESC")
+    c.execute("SELECT bin_id, name, lat, lng, fill_percent, status, is_priority, fire_detected, tilt_detected FROM bins ORDER BY lat DESC")
     all_bins = c.fetchall()
     c.execute("SELECT bin_id, action_status FROM trip_stops")
     completed_or_skipped = {r[0]: r[1] for r in c.fetchall()}
@@ -767,12 +877,18 @@ def optimize_route(_authorized: Optional[dict] = Depends(require_read_access)):
 
     selected = []
     for b in all_bins:
-        bid, name, lat, lng, fill, status, prio = b
+        bid, name, lat, lng, fill, status, prio, fire_active, tilt_active = b
         if bid in completed_or_skipped:
+            continue
+        # A gas-risk warning blocks ordinary collection. Tilt alone is advisory:
+        # a full/approved-priority tilted bin stays eligible, with a driver warning.
+        # Combined gas + tilt is still blocked by the gas-risk condition.
+        if REQUIRE_PRIORITY_REVIEW and fire_active:
             continue
         if status == "NEED_COLLECTION" or prio == 1:
             selected.append({"id": bid, "name": name, "lat": lat, "lng": lng,
-                             "fill": fill, "is_priority": bool(prio)})
+                             "fill": fill, "is_priority": bool(prio),
+                             "tilt_detected": bool(tilt_active)})
 
     if not selected and start_id == "DEPOT":
         conn.close()
@@ -870,13 +986,20 @@ def confirm_collection(req: ConfirmInput, _authorized: None = Depends(require_ad
         c.execute("INSERT OR REPLACE INTO trip_stops VALUES (?,?,?,?,?)",
                   (0, req.bin_id, req.action, req.reason, now))
         if req.action == "COLLECTED":
+            c.execute("UPDATE priority_requests SET status='CLOSED', reviewed_at=? WHERE bin_id=? AND status IN ('PENDING','APPROVED')", (now, req.bin_id))
             if row[0]:
                 c.execute("UPDATE bins SET is_priority=0 WHERE bin_id=?", (req.bin_id,))
                 log_alert_event(c, req.bin_id, "PRIORITY_CLEARED",
                                 "Đã thu gom; đóng yêu cầu ưu tiên", now)
             log_alert_event(c, req.bin_id, "COLLECTED",
                             "Tài xế xác nhận đã thu gom; chưa xác nhận thùng rỗng bằng cảm biến", now)
+        elif req.action == "FALSE_ALARM":
+            # Distinct from SKIPPED due to inaccessible road. Explicitly cancel priority.
+            c.execute("UPDATE bins SET is_priority=0 WHERE bin_id=?", (req.bin_id,))
+            c.execute("UPDATE priority_requests SET status='REJECTED', reviewed_at=?, note=? WHERE bin_id=?", (now, req.reason, req.bin_id))
+            log_alert_event(c, req.bin_id, "PRIORITY_FALSE_ALARM", req.reason, now)
         else:
+            # Road blocked: skip current trip only, DO NOT silently cancel valid priority.
             log_alert_event(c, req.bin_id, "SKIPPED", req.reason, now)
         conn.commit()
         return {"status": "confirmed", "bin_id": req.bin_id, "action": req.action}

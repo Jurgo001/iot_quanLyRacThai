@@ -98,6 +98,22 @@ int lastRawButton = HIGH;
 int stableButton = HIGH;
 unsigned long lastButtonChangeMs = 0;
 
+// WASTEFLOW_PRIORITY_LED_V1: two NON-BLOCKING flashes of the existing green LED.
+// The signal confirms local queue acceptance, NOT backend delivery/approval.
+// Start dark even if green was already steadily lit for a normal bin.
+const unsigned long PRIORITY_LED_FEEDBACK_MS = 620UL;
+unsigned long priorityLedStartedMs = 0;
+bool priorityLedPending = false;
+
+bool priorityLedFeedbackActive(unsigned long now) {
+  if (!priorityLedPending) return false;
+  if ((unsigned long)(now - priorityLedStartedMs) >= PRIORITY_LED_FEEDBACK_MS) {
+    priorityLedPending = false;
+    return false;
+  }
+  return true;
+}
+
 void updateLocalLeds(float fill, const String& status) {
   // Safety alarms take visual precedence over normal fill-level LEDs.
   if (fireDetected) {
@@ -118,7 +134,18 @@ void updateLocalLeds(float fill, const String& status) {
     digitalWrite(LED_RED_PIN, (millis() / 300) % 2 ? HIGH : LOW);
     return;
   }
-  digitalWrite(LED_GREEN_PIN, fill < 60.0f ? HIGH : LOW);
+  // Preserve the yellow/red fullness LEDs. Only green gives confirmation.
+  // Fire, tilt and sensor-error alarms above always override this feedback.
+  const unsigned long now = millis();
+  if (priorityLedFeedbackActive(now)) {
+    const unsigned long elapsed = (unsigned long)(now - priorityLedStartedMs);
+    // OFF 100ms, ON 150ms, OFF 120ms, ON 150ms, OFF 100ms.
+    const bool greenPulse = (elapsed >= 100UL && elapsed < 250UL) ||
+                            (elapsed >= 370UL && elapsed < 520UL);
+    digitalWrite(LED_GREEN_PIN, greenPulse ? HIGH : LOW);
+  } else {
+    digitalWrite(LED_GREEN_PIN, fill < 60.0f ? HIGH : LOW);
+  }
   digitalWrite(LED_YELLOW_PIN, fill >= 60.0f && fill < 80.0f ? HIGH : LOW);
   digitalWrite(LED_RED_PIN, fill >= 80.0f ? HIGH : LOW);
 }
@@ -396,6 +423,9 @@ void flushOutbox(unsigned long now) {
   if (sent) {
     Serial.println("[QUEUE] Da nhan ACK: " + firstId);
     outbox.removeAcknowledgedFront();
+    if ((oldest.flags & QF_PRIORITY) != 0) {
+      Serial.println("[PRIORITY_ACK] Backend ACKed priority message; Admin review is separate");
+    }
     consecutiveHttpFailures = 0;
     nextRetryDelayMs = HTTP_NEXT_INTERVAL_MS;
   } else {
@@ -441,7 +471,6 @@ void loop() {
                   tiltDetected, lastTiltAngleDeg, fireDetected, digitalRead(MQ2_DIGITAL_PIN));
   }
   sampleSensor(now);
-  updateLocalLeds(fillPercent, sensorStatus);
 
   bool periodic = now - lastTelemetryAttemptMs >= SEND_INTERVAL_MS;
   bool fillChanged = readingReady && sensorStatus == "OK" &&
@@ -455,8 +484,18 @@ void loop() {
       haveQueuedTelemetry = true;
       lastQueuedSensorStatus = sensorStatus;
       if (sensorStatus == "OK") lastQueuedFill = fillPercent;
+      if (priorityEvent) {
+        priorityLedStartedMs = millis();
+        priorityLedPending = true;
+        Serial.println("[PRIORITY_LED] Queued OK: green LED blinks twice (local confirmation only)");
+      }
+    } else if (priorityEvent) {
+      Serial.println("[PRIORITY_LED] No green feedback: priority message could not be queued");
     }
   }
+
+  // The state machine must update after enqueue, so feedback starts immediately.
+  updateLocalLeds(fillPercent, sensorStatus);
 
   if (now - lastDebugMs >= DEBUG_INTERVAL_MS) {
     lastDebugMs = now;
@@ -465,6 +504,12 @@ void loop() {
                   sensorStatus.c_str(), tiltDetected, lastTiltAngleDeg, fireDetected,
                   (int)outbox.count(), WiFi.status() == WL_CONNECTED);
   }
-  flushOutbox(millis());
+  // HTTP POST may block up to 1.5s, longer than the LED pulses.
+  // Defer it for ~620ms while a normal-bin feedback is being displayed.
+  // Safety alarms still take precedence and allow immediate transmission.
+  const bool ledBusy = priorityLedFeedbackActive(millis());
+  if (!ledBusy || fireDetected || tiltDetected || sensorStatus != "OK") {
+    flushOutbox(millis());
+  }
   // HTTPClient POST can still block for up to its timeout (1.5 s); not hard real-time.
 }
