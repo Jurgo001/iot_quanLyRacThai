@@ -667,7 +667,7 @@
         // P1-2: Only simulated bins have manual controls. Wokwi BIN_01 is read-only here.
         const simControlsHtml = b.data_source === 'WOKWI'
           ? `<div class="sim-slider-row" style="background:#e0f2fe; color:#075985;">
-               <span>📡 Wokwi ESP32 (chỉ đọc). Đổi khoảng cách tại cảm biến HC-SR04 trên Wokwi.</span>
+               <span>📡 Wokwi ESP32 (chỉ đọc). Đổi riêng khoảng cách Trái / Giữa / Phải tại 3 HC-SR04 trên Wokwi.</span>
              </div>`
           : `<div class="sim-slider-row">
                <span>Mô phỏng:</span>
@@ -688,6 +688,7 @@
             <div class="fill-track"><div style="width:${Math.max(0,Math.min(100,b.fill_percent))}%;background:${color}"></div></div>
             ${hasFire ? '<div class="hazard-alert fire">Nguy cơ cháy do khí · Yêu cầu xử lý an toàn</div>' : ''}
             ${hasTilt ? '<div class="hazard-alert tilt">Thùng nghiêng · Vẫn được lập tuyến nếu cần thu gom; tài xế phải kiểm tra hiện trường</div>' : ''}
+            ${spatialCardHtml(b)}
             ${collected ? '<p class="p3-note">Đã thu gom trong chuyến. Phần trăm phía trên là số đo cảm biến gần nhất, chưa tự đặt về 0%.</p>' : ''}
             ${b.is_priority && dashboardIdentity?.role === 'admin' ? `<div class="bin-actions"><button class="btn btn-skip" onclick="cancelPriority('${b.bin_id}')">Hủy ưu tiên (Admin)</button></div>` : ''}
             ${tripStatusHtml}
@@ -753,6 +754,50 @@
         }
       }
       return false;
+    }
+
+    // WASTEFLOW_THREE_HCSR04_V1: user-facing spatial readings.
+    function spatialCardHtml(bin) {
+      const s = bin.spatial;
+      if (!s) return bin.data_source === 'WOKWI'
+        ? '<p class="p3-note">Chưa có bản tin ba HC-SR04; đang hiển thị dữ liệu firmware cũ.</p>' : '';
+      const labels = ['Trái', 'Giữa', 'Phải'];
+      const sensorText = s.distances_cm.map((cm, i) => {
+        const fill = cm >= 0 ? Math.max(0, Math.min(100, (100 - cm) * 1.25)).toFixed(1) + '%' : 'Lỗi';
+        return `<span style="padding:5px;border:1px solid #d5e7df;border-radius:5px">${labels[i]}: <b>${fill}</b></span>`;
+      }).join('');
+      const note = {
+        'REVIEW_REQUIRED': '⚠️ Mức đầy không đồng đều, cần kiểm tra. Không tự kết luận là chai nhựa.',
+        'FULL_UNEVEN': '⚠️ Hai vùng trở lên báo đầy; đã đưa vào tuyến, lưu ý phân bố không đồng đều.',
+        'FULL_DEGRADED': '⚠️ Một cảm biến lỗi; hai vùng còn lại đều báo đầy.',
+        'DEGRADED': '⚠️ Một cảm biến lỗi; cần kiểm tra thiết bị.',
+        'SENSOR_ERROR': '❌ Hai hoặc ba cảm biến không hợp lệ; không tự quyết định mức đầy.',
+        'FULL': '✅ Nhiều vùng báo đầy.',
+        'NORMAL': 'Đo ở ba vị trí, chưa có bất thường.'
+      }[s.assessment] || 'Đang đánh giá phân bố mức đầy';
+      const decision = s.review_decision === 'APPROVE_COLLECTION' ? 'Admin đã xác nhận cần thu gom'
+        : s.review_decision === 'MONITOR' ? 'Admin chọn tiếp tục theo dõi' : 'Chưa có quyết định';
+      const buttons = s.review_required && dashboardIdentity?.role === 'admin'
+        ? `<div class="bin-actions"><button class="btn btn-collect" onclick="reviewSpatial('${bin.bin_id}', true)">Xác nhận cần thu gom</button><button class="btn btn-skip" onclick="reviewSpatial('${bin.bin_id}', false)">Tiếp tục theo dõi</button></div>` : '';
+      return `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:5px;font-size:11px">${sensorText}</div>
+        <div class="hazard-alert tilt" style="margin-top:6px">${note}<br>Độ tin cậy định tính: ${escapeHtml(s.confidence || '—')}${s.review_required ? '<br>' + escapeHtml(decision) : ''}</div>${buttons}`;
+    }
+
+    async function reviewSpatial(binId, approve) {
+      if (dashboardIdentity?.role !== 'admin') { window.alert('Chỉ Admin được xác minh mức đầy'); return; }
+      const reason = window.prompt(approve
+        ? 'Lý do xác minh cần thu gom (sau kiểm tra hiện trường):'
+        : 'Lý do tiếp tục theo dõi:', approve ? 'Đã xác minh thực địa: cần thu gom' : 'Chờ xác minh thêm');
+      if (reason === null) return;
+      if (reason.trim().length < 3 || reason.trim().length > 200) {
+        window.alert('Lý do cần 3–200 ký tự'); return;
+      }
+      const ok = await adminPost('/api/spatial/review', {
+        bin_id:binId, decision:approve?'APPROVE_COLLECTION':'MONITOR', reason:reason.trim()
+      });
+      if (!ok) return;
+      await loadBins(); await loadLogs();
+      if (lastRouteData) await optimizeRoute();
     }
 
     async function reviewPriority(binId, approve) {
@@ -927,7 +972,7 @@
         const tiltWarning = !isDepot && data.ordered_stops?.some(s => s.id === leg.to_id && s.tilt_detected)
           ? '<div class="hazard-alert tilt">⚠️ Thùng đang nghiêng: kiểm tra và ổn định thùng nếu an toàn trước khi thu gom; nếu không an toàn, chọn Báo sự cố.</div>'
           : '';
-        return `<article class="driver-stop ${index === 0 ? 'next-stop' : ''}"><div class="stop-label"><span>${index === 0 ? 'ĐIỂM TIẾP THEO' : 'ĐIỂM ' + leg.step}</span><b>${Number(leg.distance_m).toLocaleString('vi-VN')} m</b></div><h3>${escapeHtml(leg.to_name)}</h3>${tiltWarning}${!isDepot ? `<div class="driver-actions"><button class="btn btn-collect" onclick="confirmStop('${leg.to_id}', 'COLLECTED')">Xác nhận thu gom</button><button class="btn btn-skip" onclick="openSkipModal('${leg.to_id}')">Báo sự cố</button>${data.ordered_stops?.some(s => s.id === leg.to_id && s.is_priority) ? `<button class="btn btn-skip" onclick="reportFalsePriority('${leg.to_id}')">Báo ưu tiên sai</button>` : ''}</div>` : '<p class="p3-note">Trở về điểm tập kết</p>'}<details class="route-details"><summary>Xem chặng</summary><p class="p3-note">${escapeHtml(leg.from_id)} → ${escapeHtml(leg.to_id)}<br>${escapeHtml(String(leg.via_nodes))}</p></details></article>`;
+        return `<article class="driver-stop ${index === 0 ? 'next-stop' : ''}"><div class="stop-label"><span>${index === 0 ? 'ĐIỂM TIẾP THEO' : 'ĐIỂM ' + leg.step}</span><b>${Number(leg.distance_m).toLocaleString('vi-VN')} m</b></div><h3>${escapeHtml(leg.to_name)}</h3>${tiltWarning}${!isDepot && data.ordered_stops?.some(s => s.id === leg.to_id && s.spatial_warning) ? '<div class="hazard-alert tilt">⚠️ Mức đầy ba vùng không đồng đều / có cảm biến suy giảm. Kiểm tra thùng tại chỗ trước khi thu gom.</div>' : ''}${!isDepot ? `<div class="driver-actions"><button class="btn btn-collect" onclick="confirmStop('${leg.to_id}', 'COLLECTED')">Xác nhận thu gom</button><button class="btn btn-skip" onclick="openSkipModal('${leg.to_id}')">Báo sự cố</button>${data.ordered_stops?.some(s => s.id === leg.to_id && s.is_priority) ? `<button class="btn btn-skip" onclick="reportFalsePriority('${leg.to_id}')">Báo ưu tiên sai</button>` : ''}</div>` : '<p class="p3-note">Trở về điểm tập kết</p>'}<details class="route-details"><summary>Xem chặng</summary><p class="p3-note">${escapeHtml(leg.from_id)} → ${escapeHtml(leg.to_id)}<br>${escapeHtml(String(leg.via_nodes))}</p></details></article>`;
       }).join('');
     }
 

@@ -13,9 +13,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ConfigDict, StrictBool, model_validator
 if __package__:
     from .p3_auth import init_auth_tables, authenticate, issue_token, verify_bearer
+    from . import wf_spatial as spatial
 else:
     # P2 tests load app.py into an isolated temporary directory as a module.
     from p3_auth import init_auth_tables, authenticate, issue_token, verify_bearer
+    import wf_spatial as spatial
 
 app = FastAPI(title="Hệ Thống Quản Lý Rác Thải Thông Minh - Nhóm 15 HUIT")
 
@@ -249,6 +251,7 @@ def init_db():
     init_auth_tables(DB_FILE)
 
 init_db()
+spatial.migrate(DB_FILE)  # WASTEFLOW_THREE_HCSR04_V1: additive tables only.
 
 # P1-1: Reject malformed or inconsistent telemetry BEFORE writing to SQLite.
 class TelemetryInput(BaseModel):
@@ -266,9 +269,13 @@ class TelemetryInput(BaseModel):
     # Optional for old Wokwi firmware; strict bool rejects 0/1/string guesses.
     tilt_detected: StrictBool = False
     fire_detected: StrictBool = False
+    # Optional: old firmware and legacy NVS packets remain valid.
+    ultrasonic_cm: Optional[List[float]] = Field(default=None, min_length=3, max_length=3)
 
     @model_validator(mode="after")
     def ensure_consistency(self):
+        spatial.validate_telemetry(self.ultrasonic_cm, self.distance_cm,
+                                   self.fill_percent, self.sensor_status)
         if self.sensor_status == "SENSOR_ERROR":
             if self.distance_cm != -1.0 or self.fill_percent != -1.0:
                 raise ValueError("SENSOR_ERROR requires distance_cm=-1 and fill_percent=-1")
@@ -467,6 +474,28 @@ def cancel_priority(req: PriorityCancelInput, reviewer: dict = Depends(require_p
         return {"status": "cancelled", "bin_id": req.bin_id}
 
 
+# WASTEFLOW_THREE_HCSR04_V1: Admin verification of uneven filling.
+class SpatialReviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    bin_id: str = Field(pattern=r"^BIN_0[1-6]$")
+    decision: Literal["APPROVE_COLLECTION", "MONITOR"]
+    reason: str = Field(min_length=3, max_length=200)
+
+
+@app.post("/api/spatial/review")
+def review_spatial(req: SpatialReviewInput, reviewer: dict = Depends(require_priority_admin)):
+    result = spatial.review(DB_FILE, req.bin_id, req.decision, req.reason, reviewer["username"])
+    if result["status"] == "no_pending_review":
+        raise HTTPException(status_code=409, detail="No pending spatial review")
+    return result
+
+
+@app.get("/api/spatial/history")
+def spatial_history(bin_id: str = Query(pattern=r"^BIN_0[1-6]$"),
+                    _authorized: Optional[dict] = Depends(require_read_access)):
+    return {"bin_id": bin_id, "samples": spatial.history(DB_FILE, bin_id)}
+
+
 # 1. API Nhận bản tin từ mạch Wokwi ESP32
 @app.post("/api/telemetry")
 def receive_telemetry(data: TelemetryInput, _authorized: None = Depends(require_device_key)):
@@ -503,6 +532,8 @@ def receive_telemetry(data: TelemetryInput, _authorized: None = Depends(require_
     c.execute('''INSERT INTO telemetry_delivery_audit
         (message_id, captured_at_unix, received_at, delivery_delay_seconds)
         VALUES (?,?,?,?)''', (data.message_id, data.captured_at_unix, now, delay))
+    # Store per-zone evidence atomically with telemetry and its ACK.
+    spatial.record(c, data.bin_id, data.message_id, data.ultrasonic_cm, now)
     new_prio = 1 if data.is_priority else old_prio
     if REQUIRE_PRIORITY_REVIEW:
         # Never dispatch solely because a public button was pressed.
@@ -727,6 +758,7 @@ def get_bins(_authorized: Optional[dict] = Depends(require_read_access)):
     stops = {r[0]: {"action_status": r[1], "skip_reason": r[2]} for r in c.fetchall()}
     c.execute("SELECT bin_id, status, attempts, note FROM priority_requests")
     priority_requests = {r[0]: {"status": r[1], "attempts": r[2], "note": r[3]} for r in c.fetchall()}
+    spatial_states = spatial.list_states(c)
     conn.close()
 
     now = time.time()
@@ -745,6 +777,7 @@ def get_bins(_authorized: Optional[dict] = Depends(require_read_access)):
             "is_priority": bool(r[9]),
             "tilt_detected": bool(r[12]),
             "fire_detected": bool(r[13]),
+            "spatial": spatial_states.get(r[0]),
             "alert_severity": alerts["alert_severity"],
             "alert_reasons": alerts["alert_reasons"],
             "seconds_ago": seconds_ago,
@@ -861,6 +894,7 @@ def optimize_route(_authorized: Optional[dict] = Depends(require_read_access)):
     all_bins = c.fetchall()
     c.execute("SELECT bin_id, action_status FROM trip_stops")
     completed_or_skipped = {r[0]: r[1] for r in c.fetchall()}
+    spatial_states = spatial.list_states(c)
 
     # P1-3: No live GPS exists in this mock app. Use the most recently CONFIRMED
     # COLLECTED location as a simulated vehicle position. A skipped stop does NOT
@@ -885,10 +919,24 @@ def optimize_route(_authorized: Optional[dict] = Depends(require_read_access)):
         # Combined gas + tilt is still blocked by the gas-risk condition.
         if REQUIRE_PRIORITY_REVIEW and fire_active:
             continue
-        if status == "NEED_COLLECTION" or prio == 1:
+        spatial_info = spatial_states.get(bid)
+        review_needed = spatial_info and spatial_info.get("review_required")
+        approved_spatial = bool(review_needed and spatial_info.get("review_decision") == "APPROVE_COLLECTION")
+        # A pending uncertain reading does not silently become an automatic trip.
+        # Separately verified emergency priority remains eligible when gas is safe.
+        if review_needed and not approved_spatial and not prio:
+            continue
+        # If 2+ ultrasonic zones failed, an old 'full' label is stale.
+        # Only a separately approved priority request can override this hold.
+        if spatial_info and spatial_info.get("assessment") == "SENSOR_ERROR" and not prio:
+            continue
+        if status == "NEED_COLLECTION" or prio == 1 or approved_spatial:
             selected.append({"id": bid, "name": name, "lat": lat, "lng": lng,
                              "fill": fill, "is_priority": bool(prio),
-                             "tilt_detected": bool(tilt_active)})
+                             "tilt_detected": bool(tilt_active),
+                             "spatial_warning": bool(spatial_info and spatial_info.get("assessment") in
+                                 ("FULL_UNEVEN", "FULL_DEGRADED", "REVIEW_REQUIRED")),
+                             "spatial_assessment": spatial_info.get("assessment") if spatial_info else None})
 
     if not selected and start_id == "DEPOT":
         conn.close()

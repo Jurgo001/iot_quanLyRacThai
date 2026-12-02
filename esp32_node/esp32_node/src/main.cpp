@@ -8,6 +8,7 @@
 #include "local_secrets.h" // P1-1: untracked per-device API key
 #include "p2_durable_outbox.h"
 #include "p4_sensor_math.h"
+#include "wf_three_math.h" // WASTEFLOW_THREE_HCSR04_V1
 
 // P0 patch for Jurgo001/iot_quanLyRacThai main (original blob: 0191b888...)
 // Keep hardware pins, HTTP endpoint and bin fullness thresholds unchanged.
@@ -17,8 +18,14 @@ const char* BACKEND_URL = "http://host.wokwi.internal:8000/api/telemetry";
 const char* DEVICE_ID = "ESP32_NODE_01";
 const char* BIN_ID = "BIN_01";
 
-const int TRIG_PIN = 5;
+const int TRIG_PIN = 5;  // Middle sensor, preserved
 const int ECHO_PIN = 18;
+const int TRIG_LEFT_PIN = 32;
+const int ECHO_LEFT_PIN = 34;
+const int TRIG_RIGHT_PIN = 19;
+const int ECHO_RIGHT_PIN = 23;
+const int ULTRASONIC_TRIG_PINS[3] = {TRIG_LEFT_PIN, TRIG_PIN, TRIG_RIGHT_PIN};
+const int ULTRASONIC_ECHO_PINS[3] = {ECHO_LEFT_PIN, ECHO_PIN, ECHO_RIGHT_PIN};
 const int LED_GREEN_PIN = 25;
 const int LED_YELLOW_PIN = 26;
 const int LED_RED_PIN = 27;
@@ -65,17 +72,20 @@ bool haveQueuedTelemetry = false;
 float lastQueuedFill = -1.0f;
 String lastQueuedSensorStatus = "";
 
-float samples[SENSOR_WINDOW] = { -1, -1, -1, -1, -1 };
-int samplePos = 0;
-int sampleCount = 0;
+// Independent temporal filters for each ultrasonic zone (left, center, right).
+float samples[3][SENSOR_WINDOW] = {};
+int samplePos[3] = {0,0,0};
+int sampleCount[3] = {0,0,0};
+float sensorDistanceCm[3] = {-1.0f,-1.0f,-1.0f};
+float medianHistory[3][SMOOTH_WINDOW] = {};
+int smoothPos[3] = {0,0,0};
+int smoothCount[3] = {0,0,0};
+uint8_t nextSensorIndex = 0;
 float distanceCm = -1.0f;
 float lastMedianCm = -1.0f;
 float fillPercent = -1.0f;
 String sensorStatus = "SENSOR_ERROR";
 bool readingReady = false;
-float medianHistory[SMOOTH_WINDOW] = { 0, 0, 0 };
-int smoothPos = 0;
-int smoothCount = 0;
 
 struct DebouncedHazard {
   int pin;
@@ -150,19 +160,31 @@ void updateLocalLeds(float fill, const String& status) {
   digitalWrite(LED_RED_PIN, fill >= 80.0f ? HIGH : LOW);
 }
 
-float readSingleDistanceCm() {
-  if (digitalRead(SW_FAULT_PIN) == LOW) return -1.0f;
-  digitalWrite(TRIG_PIN, LOW);
+
+float readSingleDistanceCm(int trigPin, int echoPin) {
+  if (digitalRead(SW_FAULT_PIN) == LOW) {
+    return -1.0f;
+  }
+
+  digitalWrite(trigPin, LOW);
   delayMicroseconds(2);
-  digitalWrite(TRIG_PIN, HIGH);
+  digitalWrite(trigPin, HIGH);
   delayMicroseconds(10);
-  digitalWrite(TRIG_PIN, LOW);
-  // pulseIn has a bounded timeout; the main loop is otherwise event/time driven.
-  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 30000);
-  if (duration == 0) return -1.0f;
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duration = pulseIn(echoPin, HIGH, 30000);
+
+  if (duration == 0) {
+    return -1.0f;
+  }
+
   float distance = (duration * 0.0343f) / 2.0f;
-  return (distance >= 2.0f && distance <= 400.0f) ? distance : -1.0f;
+
+  return (distance >= 2.0f && distance <= 400.0f)
+             ? distance
+             : -1.0f;
 }
+
 
 float calculateFillPercent(float distance) {
   float percent = (D_EMPTY - distance) * 100.0f / (D_EMPTY - D_FULL);
@@ -171,57 +193,45 @@ float calculateFillPercent(float distance) {
   return roundf(percent * 10.0f) / 10.0f;
 }
 
-// P2-1: Use a moving average of the *median* samples, not the raw echo pulses.
-// Until the window warms up, average only available entries (no startup bias).
-// Reset it on confirmed SENSOR_ERROR so recovery cannot reuse stale readings.
-void resetMedianSmoother() {
-  smoothPos = 0;
-  smoothCount = 0;
-  lastMedianCm = -1.0f;
-}
-
-float smoothMedian(float medianCm) {
-  medianHistory[smoothPos] = medianCm;
-  smoothPos = (smoothPos + 1) % SMOOTH_WINDOW;
-  if (smoothCount < SMOOTH_WINDOW) smoothCount++;
-  float total = 0.0f;
-  for (int i = 0; i < smoothCount; i++) total += medianHistory[i];
-  lastMedianCm = medianCm;
-  return total / smoothCount;
-}
-
+// Sequential trigger (60ms apart) prevents cross-talk between nearby sensors.
+// Each of 3 sensors has 5-sample median and 3-median moving average.
 void sampleSensor(unsigned long now) {
   if (now - lastSampleMs < SENSOR_SAMPLE_INTERVAL_MS) return;
   lastSampleMs = now;
-  samples[samplePos] = readSingleDistanceCm();
-  samplePos = (samplePos + 1) % SENSOR_WINDOW;
-  if (sampleCount < SENSOR_WINDOW) sampleCount++;
-  if (sampleCount < SENSOR_WINDOW) return;
-
-  float valid[SENSOR_WINDOW];
-  int n = 0;
-  for (int i = 0; i < SENSOR_WINDOW; i++) {
-    if (samples[i] > 0.0f) valid[n++] = samples[i];
-  }
-  readingReady = true;
-  if (n < 3) {
-    resetMedianSmoother();
-    distanceCm = -1.0f;
-    fillPercent = -1.0f;
-    sensorStatus = "SENSOR_ERROR";
-    return;
-  }
-  for (int i = 0; i < n - 1; i++) {
-    for (int j = i + 1; j < n; j++) {
-      if (valid[j] < valid[i]) {
-        float t = valid[i]; valid[i] = valid[j]; valid[j] = t;
-      }
+  const int s = nextSensorIndex;
+  nextSensorIndex = (nextSensorIndex + 1) % 3;
+  samples[s][samplePos[s]] = readSingleDistanceCm(ULTRASONIC_TRIG_PINS[s], ULTRASONIC_ECHO_PINS[s]);
+  samplePos[s] = (samplePos[s] + 1) % SENSOR_WINDOW;
+  if (sampleCount[s] < SENSOR_WINDOW) ++sampleCount[s];
+  if (sampleCount[s] == SENSOR_WINDOW) {
+    float valid[SENSOR_WINDOW] = {};
+    int n = 0;
+    for (int i=0; i<SENSOR_WINDOW; ++i)
+      if (samples[s][i] > 0.0f) valid[n++] = samples[s][i];
+    if (n < 3) {
+      sensorDistanceCm[s] = -1.0f;
+      smoothPos[s] = 0; smoothCount[s] = 0;
+    } else {
+      for (int i=0; i<n; ++i)
+        for (int j=i+1; j<n; ++j)
+          if (valid[j] < valid[i]) { float tmp=valid[i]; valid[i]=valid[j]; valid[j]=tmp; }
+      const float med = valid[n/2];
+      if (s == 1) lastMedianCm = med;
+      medianHistory[s][smoothPos[s]] = med;
+      smoothPos[s] = (smoothPos[s] + 1) % SMOOTH_WINDOW;
+      if (smoothCount[s] < SMOOTH_WINDOW) ++smoothCount[s];
+      float total=0.0f;
+      for (int i=0; i<smoothCount[s]; ++i) total += medianHistory[s][i];
+      sensorDistanceCm[s] = total / smoothCount[s];
     }
   }
-  // P0 Median Filter retained; P2 adds a three-median moving average.
-  distanceCm = smoothMedian(valid[n / 2]);
-  fillPercent = calculateFillPercent(distanceCm);
-  sensorStatus = "OK";
+  if (sampleCount[0] < SENSOR_WINDOW || sampleCount[1] < SENSOR_WINDOW ||
+      sampleCount[2] < SENSOR_WINDOW) return;
+  readingReady = true;
+  const WfSpatialAggregate agg = wfAggregate(sensorDistanceCm);
+  distanceCm = agg.distanceCm;
+  fillPercent = agg.fillPercent;
+  sensorStatus = agg.validCount >= 2 ? "OK" : "SENSOR_ERROR";
 }
 
 bool buttonPressedOnce(unsigned long now) {
@@ -337,6 +347,11 @@ String buildJsonPayload(const EdgeTelemetryRecord& rec) {
   payload += "\"is_priority\":" + String((rec.flags & QF_PRIORITY) ? "true" : "false") + ",";
   payload += "\"tilt_detected\":" + String((rec.flags & QF_TILT) ? "true" : "false") + ",";
   payload += "\"fire_detected\":" + String((rec.flags & QF_FIRE) ? "true" : "false");
+  if (rec.reserved == 1) {
+    payload += ",\"ultrasonic_cm\":[" + String(rec.leftDeciCm / 10.0f, 1) + "," +
+               String(rec.centerDeciCm / 10.0f, 1) + "," +
+               String(rec.rightDeciCm / 10.0f, 1) + "]";
+  }
   payload += "}";
   return payload;
 }
@@ -354,6 +369,11 @@ bool enqueueTelemetry(bool priority, bool hazardTransition, unsigned long now) {
                               ? (uint32_t)utc : 0;
   record.distanceDeciCm = (int16_t)lroundf(distanceCm * 10.0f);
   record.fillDeciPercent = (int16_t)lroundf(fillPercent * 10.0f);
+  // Version-2 outbox persists all three distances for offline replay.
+  record.reserved = 1; // modern three-zone record; reserved=0 is legacy v1.
+  record.leftDeciCm = sensorDistanceCm[0] >= 0 ? (int16_t)lroundf(sensorDistanceCm[0]*10.0f) : -10;
+  record.centerDeciCm = sensorDistanceCm[1] >= 0 ? (int16_t)lroundf(sensorDistanceCm[1]*10.0f) : -10;
+  record.rightDeciCm = sensorDistanceCm[2] >= 0 ? (int16_t)lroundf(sensorDistanceCm[2]*10.0f) : -10;
   record.flags = (sensorStatus == "SENSOR_ERROR" ? QF_SENSOR_ERROR : 0) |
                  (priority ? QF_PRIORITY : 0) |
                  (tiltDetected ? QF_TILT : 0) |
@@ -442,6 +462,8 @@ void setup() {
   Serial.begin(115200);
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
+  pinMode(TRIG_LEFT_PIN, OUTPUT); pinMode(ECHO_LEFT_PIN, INPUT);
+  pinMode(TRIG_RIGHT_PIN, OUTPUT); pinMode(ECHO_RIGHT_PIN, INPUT);
   pinMode(LED_GREEN_PIN, OUTPUT);
   pinMode(LED_YELLOW_PIN, OUTPUT);
   pinMode(LED_RED_PIN, OUTPUT);
@@ -471,6 +493,7 @@ void loop() {
                   tiltDetected, lastTiltAngleDeg, fireDetected, digitalRead(MQ2_DIGITAL_PIN));
   }
   sampleSensor(now);
+  // [SPATIAL] debug remains separate from P2 queue, which stays 24 slots.
 
   bool periodic = now - lastTelemetryAttemptMs >= SEND_INTERVAL_MS;
   bool fillChanged = readingReady && sensorStatus == "OK" &&
@@ -499,6 +522,10 @@ void loop() {
 
   if (now - lastDebugMs >= DEBUG_INTERVAL_MS) {
     lastDebugMs = now;
+    const WfSpatialAggregate dbg = wfAggregate(sensorDistanceCm);
+    Serial.printf("[SPATIAL] Left=%.1f Center=%.1f Right=%.1f cm valid=%u spread=%.1f%% review=%d\n",
+                  sensorDistanceCm[0],sensorDistanceCm[1],sensorDistanceCm[2],
+                  (unsigned)dbg.validCount, dbg.spreadPercent, dbg.reviewRequired);
     Serial.printf("[SENSOR] sw_fault=%d median=%.1f dist_sma=%.1f cm fill=%.1f%% status=%s tilt=%d angle=%.1f deg gas_risk=%d queue=%d WiFi=%d\n",
                   digitalRead(SW_FAULT_PIN), lastMedianCm, distanceCm, fillPercent,
                   sensorStatus.c_str(), tiltDetected, lastTiltAngleDeg, fireDetected,
